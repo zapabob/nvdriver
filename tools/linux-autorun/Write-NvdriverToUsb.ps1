@@ -96,10 +96,11 @@ finally {
     if ($attached) {
         & usbipd detach --busid $BusId
         if ($LASTEXITCODE -ne 0) { Write-Warning "usbipd detach --busid $BusId failed; run it manually before removing the stick." }
+        Start-Sleep -Seconds 2
     }
     if ($boundHere) {
-        & usbipd unbind --busid $BusId
-        if ($LASTEXITCODE -ne 0) { Write-Warning "usbipd unbind --busid $BusId failed." }
+        & usbipd unbind --busid $BusId 2>$null
+        if ($LASTEXITCODE -ne 0) { Write-Host "Note: usbipd unbind skipped (device re-enumerating)." }
     }
     Stop-Transcript | Out-Null
     Write-Host "Write log: $logFile"

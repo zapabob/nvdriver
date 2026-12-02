@@ -44,19 +44,29 @@ partprobe "$DISK" 2>/dev/null || true
 udevadm settle 2>/dev/null || sleep 2
 lsblk -o NAME,FSTYPE,LABEL,SIZE,PARTTYPE "$DISK"
 
-# Linux root = largest partition with the Linux filesystem GPT type.
-ROOT_PART="$(lsblk -bnlo NAME,SIZE,PARTTYPE "$DISK" \
-  | awk 'tolower($3)=="0fc63daf-8483-4772-8e79-3d69d8477de4"{print $2, $1}' \
-  | sort -n | tail -n 1 | awk '{print $2}')"
-[ -n "$ROOT_PART" ] || die "no Linux filesystem partition found on $DISK"
+# Linux root = largest partition with a Linux root filesystem (ext4/ext3/xfs/btrfs).
+# WSL2 has no udevd, so lsblk PARTTYPE/FSTYPE may be blank; probe each partition directly with blkid.
+ROOT_PART=""
+FSTYPE=""
+while read -r _sz pname; do
+  [ -n "$pname" ] || continue
+  fs="$(blkid -o value -s TYPE "/dev/$pname" 2>/dev/null || true)"
+  log "  probe /dev/$pname: fs=${fs:-unknown}"
+  case "$fs" in
+    ext4|ext3|xfs|btrfs)
+      ROOT_PART="$pname"
+      FSTYPE="$fs"
+      break
+      ;;
+    crypto_LUKS)
+      die "/dev/$pname is LUKS-encrypted; unlock it on Linux instead"
+      ;;
+  esac
+done < <(lsblk -bnlo SIZE,NAME,TYPE "$DISK" | awk '$3=="part"{print $1, $2}' | sort -rn)
+
+[ -n "$ROOT_PART" ] || die "no mountable Linux root filesystem (ext4/ext3/xfs/btrfs) found on $DISK"
 ROOT_DEV="/dev/$ROOT_PART"
-FSTYPE="$(blkid -o value -s TYPE "$ROOT_DEV" || true)"
 log "Root partition: $ROOT_DEV (fs=$FSTYPE)"
-case "$FSTYPE" in
-  ext4|ext3|xfs|btrfs) ;;
-  crypto_LUKS) die "root partition is LUKS-encrypted; unlock it on Linux instead" ;;
-  *) die "unsupported or unknown filesystem '$FSTYPE' on $ROOT_DEV" ;;
-esac
 
 mkdir -p "$MNT"
 if [ "$FSTYPE" = "btrfs" ]; then
