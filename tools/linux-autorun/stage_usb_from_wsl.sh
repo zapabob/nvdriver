@@ -26,11 +26,21 @@ trap cleanup EXIT
 
 [ "$(id -u)" -eq 0 ] || die "must run as root inside WSL"
 
-# Find the attached disk by exact size; refuse anything ambiguous.
-mapfile -t CANDIDATES < <(lsblk -dbno NAME,SIZE,TYPE | awk -v s="$DISK_BYTES" '$2==s && $3=="disk"{print $1}')
+modprobe usb-storage 2>/dev/null || true
+
+# Wait up to 15s for the usbipd-attached disk to appear with the exact size; refuse anything ambiguous.
+CANDIDATES=()
+for _ in $(seq 1 15); do
+  mapfile -t CANDIDATES < <(lsblk -dbno NAME,SIZE,TYPE | awk -v s="$DISK_BYTES" '$2==s && $3=="disk"{print $1}')
+  if [ "${#CANDIDATES[@]}" -eq 1 ]; then
+    break
+  fi
+  sleep 1
+done
 [ "${#CANDIDATES[@]}" -eq 1 ] || die "expected exactly 1 disk of $DISK_BYTES bytes, found ${#CANDIDATES[@]}: ${CANDIDATES[*]:-none}"
 DISK="/dev/${CANDIDATES[0]}"
 log "USB disk in WSL: $DISK"
+partprobe "$DISK" 2>/dev/null || true
 udevadm settle 2>/dev/null || sleep 2
 lsblk -o NAME,FSTYPE,LABEL,SIZE,PARTTYPE "$DISK"
 
