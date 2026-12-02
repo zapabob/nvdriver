@@ -3,7 +3,9 @@
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
 use crate::inventory::{CardInventory, InventoryCard};
-use crate::rmapi::client::{AttachedGpu, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS};
+use crate::rmapi::client::{
+    AttachedGpu, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS, MAX_SLI_GPUS,
+};
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
 use nv_rs_abi::CardInfo;
@@ -50,6 +52,13 @@ pub struct GpuTable {
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
     pub force_p2p: u32,
+    /// Whether unlocked multi-GPU 3D SLI (`0x210..0x21d`) is enabled (auto-falls back to
+    /// single-GPU mode whenever fewer than 2 linked GPUs remain).
+    pub unlock_sli: bool,
+    /// GPU ids currently linked into an active 3D SLI device (`INVALID_ID` for unused slots).
+    sli_linked_ids: [u32; MAX_SLI_GPUS],
+    /// Number of GPUs currently linked into the active 3D SLI device (`0` or `2..=MAX_SLI_GPUS`).
+    sli_linked_count: u8,
     pub props: SystemProps,
 }
 
@@ -60,6 +69,9 @@ impl GpuTable {
             order: [NO_SLOT; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
+            unlock_sli: true,
+            sli_linked_ids: [INVALID_ID; MAX_SLI_GPUS],
+            sli_linked_count: 0,
             props: SystemProps::new(),
         }
     }
@@ -101,6 +113,7 @@ impl GpuTable {
             self.order[index] = core::hint::black_box(self.order[index + 1]);
         }
         self.order[MAX_GPUS - 1] = NO_SLOT;
+        self.reconcile_sli_fallback();
         Ok(())
     }
     pub fn len(&self) -> usize {
@@ -117,7 +130,96 @@ impl GpuTable {
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .ok_or(ENOENT)?;
         gpu.attached = attached;
+        if attached.is_none() {
+            self.reconcile_sli_fallback();
+        }
         Ok(())
+    }
+    /// Links `gpu_ids` (`2..=MAX_SLI_GPUS` distinct attached GPUs) into an unlocked 3D SLI
+    /// device. Returns `EINVAL` if `unlock_sli` is disabled, fewer than 2 GPUs are provided,
+    /// or any GPU id is missing / unattached / duplicated.
+    pub fn link_sli_device(&mut self, gpu_ids: &[u32]) -> Result<(), i32> {
+        if !self.unlock_sli || gpu_ids.len() < 2 || gpu_ids.len() > MAX_SLI_GPUS {
+            return Err(EINVAL);
+        }
+        for (i, &id) in gpu_ids.iter().enumerate() {
+            if id == INVALID_ID || gpu_ids[..i].contains(&id) {
+                return Err(EINVAL);
+            }
+            let attached = self
+                .gpus
+                .iter()
+                .flatten()
+                .find(|gpu| gpu.card.gpu_id == id)
+                .is_some_and(|gpu| gpu.attached.is_some());
+            if !attached {
+                return Err(EINVAL);
+            }
+        }
+        self.unlink_sli_device();
+        for (subdev, &id) in gpu_ids.iter().enumerate() {
+            self.sli_linked_ids[subdev] = id;
+            if let Some(gpu) = self
+                .gpus
+                .iter_mut()
+                .flatten()
+                .find(|gpu| gpu.card.gpu_id == id)
+            {
+                if let Some(att) = gpu.attached.as_mut() {
+                    att.flags.sli_linked = true;
+                    att.sli_status = 0;
+                    att.subdevice_instance = subdev as u32;
+                }
+            }
+        }
+        self.sli_linked_count = gpu_ids.len() as u8;
+        Ok(())
+    }
+    /// Unlinks any active 3D SLI device and restores every remaining attached GPU to clean
+    /// single-GPU state (`sli_linked = false`, `subdevice_instance = 0`).
+    pub fn unlink_sli_device(&mut self) {
+        self.sli_linked_count = 0;
+        for slot in &mut self.sli_linked_ids {
+            *slot = core::hint::black_box(INVALID_ID);
+        }
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(att) = gpu.attached.as_mut() {
+                att.flags.sli_linked = false;
+                att.sli_status = 0;
+                att.subdevice_instance = 0;
+            }
+        }
+    }
+    /// Automatic single-GPU fallback: if `unlock_sli` is disabled or any member of an active
+    /// SLI link has been unplugged/detached (leaving fewer GPUs or a broken link), tears down
+    /// the SLI link cleanly so the remaining GPU(s) keep operating standalone.
+    /// Returns `true` if a fallback teardown was performed.
+    pub fn reconcile_sli_fallback(&mut self) -> bool {
+        let linked = usize::from(self.sli_linked_count);
+        if linked == 0 {
+            return false;
+        }
+        let all_present = self.unlock_sli
+            && linked >= 2
+            && self.sli_linked_ids[..linked].iter().all(|&id| {
+                self.gpus
+                    .iter()
+                    .flatten()
+                    .find(|gpu| gpu.card.gpu_id == id)
+                    .is_some_and(|gpu| gpu.attached.is_some())
+            });
+        if !all_present {
+            self.unlink_sli_device();
+            return true;
+        }
+        false
+    }
+    /// Enables or disables unlocked 3D SLI; disabling immediately triggers single-GPU fallback.
+    pub fn set_unlock_sli(&mut self, enable: bool) {
+        self.unlock_sli = enable;
+        if !enable {
+            self.reconcile_sli_fallback();
+        }
     }
 }
 
@@ -175,7 +277,9 @@ impl GpuTable {
             return None;
         }
         gpu.attached = None;
-        Some(gpu.card.gpu_id)
+        let gpu_id = gpu.card.gpu_id;
+        self.reconcile_sli_fallback();
+        Some(gpu_id)
     }
     /// GPU id of the attached GPU with this device instance.
     pub fn attached_device(&self, instance: u32) -> Option<u32> {
@@ -311,6 +415,12 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn unlock_sli(&self) -> bool {
+        self.unlock_sli
+    }
+    fn sli_linked_count(&self) -> usize {
+        usize::from(self.sli_linked_count)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
@@ -474,5 +584,126 @@ mod tests {
             EBUSY
         );
         assert_eq!(sys_params(&mut latched, &[0; 4]), EINVAL);
+    }
+
+    #[test]
+    fn sli_unlock_and_auto_fallback_when_one_gpu_removed() {
+        use crate::rmapi::client::{
+            gpu_get_sli_config_info_v2, gpu_get_valid_sli_configs, gpu_get_valid_sli_configs_v2,
+            SLI_INFO_ACTIVE, SLI_INFO_ALLOW_SLI_MOSAIC, SLI_INFO_VIDLINK,
+            SLI_STATUS_INVALID_GPU_COUNT, SLI_STATUS_OK,
+        };
+        use crate::rmapi::status;
+
+        let mut table = GpuTable::new();
+        for (minor, bus) in [(0u32, 0x1au8), (1u32, 0x3du8)] {
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+            assert_eq!(table.open(minor), Ok(()));
+        }
+
+        // 2 GPUs attached -> unlocked 3D SLI advertises 1 valid 2-GPU config.
+        let mut p210 = [0u8; 24];
+        assert_eq!(gpu_get_valid_sli_configs(&table, &mut p210), status::OK);
+        assert_eq!(
+            u32::from_le_bytes(p210[0..4].try_into().unwrap()),
+            SLI_STATUS_OK
+        );
+        assert_eq!(u32::from_le_bytes(p210[4..8].try_into().unwrap()), 1);
+
+        // Link the 2 GPUs into an active SLI device.
+        assert_eq!(table.link_sli_device(&[0x1a00, 0x3d00]), Ok(()));
+        assert_eq!(table.sli_linked_count(), 2);
+        assert!(table.attached(0).unwrap().flags.sli_linked);
+        assert!(table.attached(1).unwrap().flags.sli_linked);
+
+        let mut p21c = [0xa5u8; 13_324];
+        assert_eq!(gpu_get_valid_sli_configs_v2(&table, &mut p21c), status::OK);
+        assert_eq!(
+            u32::from_le_bytes(p21c[0..4].try_into().unwrap()),
+            SLI_STATUS_OK
+        );
+        assert_eq!(u32::from_le_bytes(p21c[4..8].try_into().unwrap()), 1);
+        let expected_info = SLI_INFO_VIDLINK | SLI_INFO_ALLOW_SLI_MOSAIC | SLI_INFO_ACTIVE;
+        assert_eq!(
+            u32::from_le_bytes(p21c[8..12].try_into().unwrap()),
+            expected_info
+        );
+        assert_eq!(u32::from_le_bytes(p21c[16..20].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(p21c[20..24].try_into().unwrap()), 0x1a00);
+        assert_eq!(u32::from_le_bytes(p21c[24..28].try_into().unwrap()), 0x3d00);
+        assert_eq!(
+            u32::from_le_bytes(p21c[28..32].try_into().unwrap()),
+            INVALID_ID
+        );
+
+        // Unplug/remove one GPU -> automatic fallback to standalone single-GPU mode.
+        assert_eq!(table.remove(0x3d00), Ok(()));
+        assert_eq!(table.sli_linked_count(), 0);
+        let remaining = table.attached(0).expect("remaining GPU stays attached");
+        assert_eq!(remaining.gpu_id, 0x1a00);
+        assert!(!remaining.flags.sli_linked);
+        assert_eq!(remaining.subdevice_instance, 0);
+
+        let mut p210_fb = [0u8; 24];
+        assert_eq!(gpu_get_valid_sli_configs(&table, &mut p210_fb), status::OK);
+        assert_eq!(
+            u32::from_le_bytes(p210_fb[0..4].try_into().unwrap()),
+            SLI_STATUS_INVALID_GPU_COUNT
+        );
+        assert_eq!(u32::from_le_bytes(p210_fb[4..8].try_into().unwrap()), 0);
+
+        assert_eq!(gpu_get_valid_sli_configs_v2(&table, &mut p21c), status::OK);
+        assert_eq!(
+            u32::from_le_bytes(p21c[0..4].try_into().unwrap()),
+            SLI_STATUS_INVALID_GPU_COUNT
+        );
+        assert_eq!(u32::from_le_bytes(p21c[4..8].try_into().unwrap()), 0);
+
+        let mut p21d = [0u8; 16];
+        assert_eq!(gpu_get_sli_config_info_v2(&table, &mut p21d), status::OK);
+        assert_eq!(
+            u32::from_le_bytes(p21d[0..4].try_into().unwrap()),
+            SLI_STATUS_INVALID_GPU_COUNT
+        );
+        assert_eq!(u32::from_le_bytes(p21d[8..12].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn sli_auto_fallback_on_release_and_disable() {
+        let mut table = GpuTable::new();
+        for (minor, bus) in [(0u32, 0x1au8), (1u32, 0x3du8)] {
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+            assert_eq!(table.open(minor), Ok(()));
+        }
+        assert_eq!(table.link_sli_device(&[0x1a00, 0x3d00]), Ok(()));
+        assert_eq!(table.sli_linked_count(), 2);
+
+        // Releasing one GPU's device node falls back cleanly to single-GPU mode.
+        assert_eq!(table.release(1), Some(0x3d00));
+        assert_eq!(table.sli_linked_count(), 0);
+        assert!(!table.attached(0).unwrap().flags.sli_linked);
+
+        // Re-opening restores 2-GPU capability; disabling `unlock_sli` also falls back cleanly.
+        assert_eq!(table.open(1), Ok(()));
+        assert_eq!(table.link_sli_device(&[0x1a00, 0x3d00]), Ok(()));
+        table.set_unlock_sli(false);
+        assert_eq!(table.sli_linked_count(), 0);
+        assert_eq!(table.link_sli_device(&[0x1a00, 0x3d00]), Err(EINVAL));
     }
 }

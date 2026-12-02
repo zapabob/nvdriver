@@ -67,6 +67,7 @@ extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
 extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+extern int nv_rs_rmapi_set_unlock_sli(void *node, bool unlock_sli);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
@@ -255,6 +256,17 @@ module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+
+/*
+ * Unlocked multi-GPU 3D SLI (0x0000_0210..021d): advertises valid SLI configs
+ * when >= 2 GPUs are attached and automatically falls back to standalone
+ * single-GPU mode if one GPU is removed or detached.
+ */
+static bool unlock_sli = true;
+module_param(unlock_sli, bool, 0444);
+MODULE_PARM_DESC(unlock_sli,
+                 "Unlock multi-GPU 3D SLI config reporting with automatic single-GPU fallback (default: 1)");
+module_param_named(NVreg_UnlockSLI, unlock_sli, bool, 0444);
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -1880,6 +1892,7 @@ int nv_rs_rmapi_node_init(void)
             pci_dev_put(bridge);
         }
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        nv_rs_rmapi_set_unlock_sli(state, unlock_sli);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);

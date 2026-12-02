@@ -33,6 +33,20 @@ pub const FORCE_P2P_DEFAULT: u32 = 0x11;
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
+/// Maximum number of GPUs linked into a single 3D SLI configuration.
+pub const MAX_SLI_GPUS: usize = 4;
+/// Byte size of one `NV0000_CTRL_GPU_SLI_CONFIG` entry (`0xd0`).
+pub const SLI_CONFIG_SIZE: usize = 208;
+/// `NV0000_CTRL_SLI_STATUS_OK`.
+pub const SLI_STATUS_OK: u32 = 0;
+/// `NV0000_CTRL_SLI_STATUS_INVALID_GPU_COUNT` (single GPU or post-unplug fallback).
+pub const SLI_STATUS_INVALID_GPU_COUNT: u32 = 1;
+/// `NV0000_CTRL_GPU_SLI_INFO_ACTIVE` (bit 0).
+pub const SLI_INFO_ACTIVE: u32 = 1 << 0;
+/// `NV0000_CTRL_GPU_SLI_INFO_VIDLINK` / PCIe P2P bridge present (bit 4).
+pub const SLI_INFO_VIDLINK: u32 = 1 << 4;
+/// `NV0000_CTRL_GPU_SLI_INFO_ALLOW_SLI_MOSAIC` (bit 9).
+pub const SLI_INFO_ALLOW_SLI_MOSAIC: u32 = 1 << 9;
 
 pub const CMD_BUILD_VERSION: u32 = 0x101;
 pub const CMD_P2P_GET_CAPS_V2: u32 = 0x127;
@@ -44,10 +58,17 @@ pub const CMD_FEATURES: u32 = 0x1f0;
 pub const CMD_ATTACHED_IDS: u32 = 0x201;
 pub const CMD_ID_INFO: u32 = 0x202;
 pub const CMD_ID_INFO_V2: u32 = 0x205;
+pub const CMD_GPU_GET_VALID_SLI_CONFIGS: u32 = 0x210;
+pub const CMD_GPU_LINK_SLI_DEVICE: u32 = 0x212;
+pub const CMD_GPU_UNLINK_SLI_DEVICE: u32 = 0x213;
 pub const CMD_PROBED_IDS: u32 = 0x214;
 pub const CMD_ATTACH_IDS: u32 = 0x215;
 pub const CMD_DETACH_IDS: u32 = 0x216;
+pub const CMD_GPU_GET_SLI_CONFIG_INFO: u32 = 0x217;
+pub const CMD_GPU_GET_SLI_SYSTEM_PROPERTIES: u32 = 0x21a;
 pub const CMD_GET_PCI_INFO: u32 = 0x21b;
+pub const CMD_GPU_GET_VALID_SLI_CONFIGS_V2: u32 = 0x21c;
+pub const CMD_GPU_GET_SLI_CONFIG_INFO_V2: u32 = 0x21d;
 pub const CMD_QUERY_DRAIN_STATE: u32 = 0x279;
 pub const CMD_MEMOP_ENABLE: u32 = 0x27b;
 pub const CMD_ACTIVE_DEVICE_IDS: u32 = 0x288;
@@ -244,6 +265,14 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    /// Whether unlocked multi-GPU 3D SLI configuration reporting (`0x210..0x21d`) is enabled.
+    fn unlock_sli(&self) -> bool {
+        true
+    }
+    /// Number of GPUs currently linked into an active SLI device (0 when unlinked / fallen back).
+    fn sli_linked_count(&self) -> usize {
+        0
+    }
     /// 6-bit mask of active NVLink links from `local_gpu` to `remote_gpu` (0 if PCIe-only).
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
@@ -277,6 +306,145 @@ pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     put(params, 4, domain);
     params[8..10].copy_from_slice(&bus.to_le_bytes());
     params[10..12].copy_from_slice(&slot.to_le_bytes());
+    status::OK
+}
+
+fn attached_gpu_count<S: SystemView>(system: &S) -> usize {
+    (0..MAX_GPUS)
+        .map_while(|index| system.attached(index))
+        .count()
+}
+
+fn zero_range(slice: &mut [u8]) {
+    for b in slice.iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+}
+
+/// 0x210 `NV0000_CTRL_CMD_GPU_GET_VALID_SLI_CONFIGS` (24 bytes):
+/// When `unlock_sli()` is enabled and at least 2 GPUs are attached, reports 1 valid SLI
+/// configuration (`sliStatus = 0`, `sliConfigCount = 1`). When fewer than 2 GPUs remain
+/// (single-GPU or after removing one GPU), automatically falls back to stock single-GPU
+/// behavior (`sliStatus = 1`, `sliConfigCount = 0`).
+pub fn gpu_get_valid_sli_configs<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = attached_gpu_count(system);
+    if system.unlock_sli() && count >= 2 {
+        put(params, 0, SLI_STATUS_OK);
+        put(params, 4, 1);
+        return status::OK;
+    }
+    put(params, 0, SLI_STATUS_INVALID_GPU_COUNT);
+    let list_ptr = u64::from_le_bytes([
+        params[8], params[9], params[10], params[11], params[12], params[13], params[14],
+        params[15],
+    ]);
+    if list_ptr == 0 {
+        put(params, 4, 0);
+        status::OK
+    } else if get(params, 4) > 0 {
+        status::INVALID_ARGUMENT
+    } else {
+        status::OK
+    }
+}
+
+/// 0x21c `NV0000_CTRL_CMD_GPU_GET_VALID_SLI_CONFIGS_V2` (13,324 bytes):
+/// Populates `sliConfigList[0]` in-place (zero stack footprint) with up to [`MAX_SLI_GPUS`]
+/// attached GPUs when `unlock_sli()` is enabled and >= 2 GPUs are present; automatically
+/// falls back to `sliStatus = 1`, `sliConfigCount = 0` when a GPU is removed (< 2 GPUs).
+#[inline(never)]
+pub fn gpu_get_valid_sli_configs_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 13_324 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_range(&mut params[..13_324]);
+    let count = attached_gpu_count(system);
+    if !system.unlock_sli() || count < 2 {
+        put(params, 0, SLI_STATUS_INVALID_GPU_COUNT);
+        put(params, 4, 0);
+        return status::OK;
+    }
+    let gpu_count = count.min(MAX_SLI_GPUS);
+    put(params, 0, SLI_STATUS_OK);
+    put(params, 4, 1);
+    // `sliConfigList[0]` starts at offset +8 (each entry is `SLI_CONFIG_SIZE = 208` bytes):
+    // +0x00 sliInfo, +0x04 displayGpuIndex, +0x08 gpuCount, +0x0c gpuIds[32],
+    // +0x8c masterGpuIndex, +0x90 noDisplayGpuMask.
+    let base = 8usize;
+    let mut sli_info = SLI_INFO_VIDLINK | SLI_INFO_ALLOW_SLI_MOSAIC;
+    if system.sli_linked_count() >= 2 {
+        sli_info |= SLI_INFO_ACTIVE;
+    }
+    put(params, base, sli_info);
+    put(params, base + 4, 0);
+    put(params, base + 8, gpu_count as u32);
+    for slot in 0..MAX_GPUS {
+        let id = if slot < gpu_count {
+            system.attached(slot).map_or(INVALID_ID, |gpu| gpu.gpu_id)
+        } else {
+            INVALID_ID
+        };
+        put(params, base + 12 + slot * 4, id);
+    }
+    put(params, base + 0x8c, 0);
+    put(params, base + 0x90, 0);
+    status::OK
+}
+
+/// 0x217 `NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO` (24 bytes).
+pub fn gpu_get_sli_config_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = attached_gpu_count(system);
+    if system.unlock_sli() && count >= 2 {
+        put(params, 0, SLI_STATUS_OK);
+        return status::OK;
+    }
+    let ptr = u64::from_le_bytes([
+        params[8], params[9], params[10], params[11], params[12], params[13], params[14],
+        params[15],
+    ]);
+    if ptr == 0 {
+        put(params, 0, 0);
+        status::OK
+    } else if get(params, 0) > 0 {
+        status::INVALID_ARGUMENT
+    } else {
+        status::OK
+    }
+}
+
+/// 0x21a `NV0000_CTRL_CMD_GPU_GET_SLI_SYSTEM_PROPERTIES` (unlocked: no chipset cookie gate).
+pub fn gpu_get_sli_system_properties<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() >= 4 {
+        let count = attached_gpu_count(system);
+        let sli_status = if system.unlock_sli() && count >= 2 {
+            SLI_STATUS_OK
+        } else {
+            SLI_STATUS_INVALID_GPU_COUNT
+        };
+        put(params, 0, sli_status);
+    }
+    status::OK
+}
+
+/// 0x21d `NV0000_CTRL_CMD_GPU_GET_SLI_CONFIG_INFO_V2` (16 bytes).
+pub fn gpu_get_sli_config_info_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = attached_gpu_count(system);
+    if system.unlock_sli() && count >= 2 {
+        put(params, 0, SLI_STATUS_OK);
+        put(params, 8, count.min(MAX_SLI_GPUS) as u32);
+    } else {
+        put(params, 0, SLI_STATUS_INVALID_GPU_COUNT);
+        put(params, 8, 0);
+    }
     status::OK
 }
 

@@ -1769,6 +1769,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     0
 }
 
+/// Enables or disables unlocked multi-GPU 3D SLI configuration reporting (`unlock_sli` module
+/// param; default `true`, automatically falls back to single-GPU mode when < 2 GPUs remain).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_rmapi_set_unlock_sli(node: *mut Node, unlock_sli: bool) -> i32 {
+    if !valid(node) {
+        return EINVAL;
+    }
+    (&mut *node).gpus.set_unlock_sli(unlock_sli);
+    0
+}
+
 static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
 static mut DRIVER_VERSION_Z_LEN: usize = 0;
 

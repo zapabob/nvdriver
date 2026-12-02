@@ -1132,6 +1132,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
+            client::CMD_GPU_GET_VALID_SLI_CONFIGS => {
+                client::gpu_get_valid_sli_configs(system, params)
+            }
+            client::CMD_GPU_GET_SLI_CONFIG_INFO => client::gpu_get_sli_config_info(system, params),
+            client::CMD_GPU_GET_SLI_SYSTEM_PROPERTIES => {
+                client::gpu_get_sli_system_properties(system, params)
+            }
+            client::CMD_GPU_GET_VALID_SLI_CONFIGS_V2 => {
+                client::gpu_get_valid_sli_configs_v2(system, params)
+            }
+            client::CMD_GPU_GET_SLI_CONFIG_INFO_V2 => {
+                client::gpu_get_sli_config_info_v2(system, params)
+            }
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
             client::CMD_WAIT_ATTACH_NODES => client::wait_attach_nodes(system, params),
             client::CMD_SET_INHERITED_SHARE_POLICY => {

@@ -14,7 +14,7 @@
   <img alt="Architectures: Maxwell to Rubin" src="https://img.shields.io/badge/GPUs-Maxwell%20%E2%86%92%20Rubin-76B900?style=flat-square&logo=nvidia" />
   <img alt="V100 Bandwidth: 8.33 TB/s" src="https://img.shields.io/badge/8x%20V100%20HBM2-8.33%20TB%2Fs%20(+26.2%25)-00C853?style=flat-square" />
   <img alt="RM Controls: 2,096/2,096" src="https://img.shields.io/badge/RM%20Controls-2%2C096%2F2%2C096%20(100%25)-2979FF?style=flat-square" />
-  <img alt="Workspace Tests: 943 Passed" src="https://img.shields.io/badge/Rust%20Tests-943%20Passed-00BFA5?style=flat-square" />
+  <img alt="Workspace Tests: 945 Passed" src="https://img.shields.io/badge/Rust%20Tests-945%20Passed-00BFA5?style=flat-square" />
 </p>
 
 ---
@@ -41,7 +41,7 @@ NVIDIA's closed driver enforces software product-tier, chipset, and virtualizati
 | **V100 HBM2 & P0 Boost** | `v100_hbm_ndiv=82`, `v100_p0_gpc_ndiv=190` *(runtime-writable)* | Raises GV100 HBM2 from `877.5 MHz` → **`1107.0 MHz`** (V100S factory spec, **+26.2%** / `1,041.7 GB/s` per GPU) + dynamic P0 boost (`1290 MHz` all-bin / `1425 MHz` golden-bin) with 16-partition lock verify & rollback |
 | **Ada Tensor Core Unlock** | `unlock_ada_tensor=1` *(opt-in)* | Pre-GSP Ada Lovelace (`AD10x` / RTX 40-series) SM Speed-Select FP32-accumulate Tensor Core unlock (`SS0=0x88888888`, `SS1=0x8`, PLM-guarded) |
 | **GPUDirect RDMA & `dma-buf`** | Enabled by default | Unlocked `NV50_THIRD_PARTY_P2P` (`0x503c`), native Linux `dma-buf` + `P2PDMA`, and `nvidia_rs_peermem.ko` |
-| **SLI / Mosaic Framelock** | Enabled by default | Removes the Quadro-only gate (`pGpu+0x541b`) on Multi-Head SLI / Mosaic Framelock (`NV30F1`) sync groups |
+| **3D SLI & Mosaic Framelock** | `unlock_sli=1` *(default, auto-fallback)* | Unlocks multi-GPU 3D SLI config reporting (`0x0000_0210..021d`) + Multi-Head SLI / Mosaic Framelock (`NV30F1`, Quadro gate removed), with automatic single-GPU fallback if a GPU is unplugged/detached |
 | **vGPU / SR-IOV / CMP / NVENC** | Enabled by default | No CPUID hypervisor block, no per-CSP PCI ID allowlists, no 20-min/24-hr GRID timers, full compute on CMP `30HX–170HX` & `100-210`, unrestricted NVENC sessions |
 | **Unprivileged Profiling & ECC** | `unpriv_profiling=1`, `disable_ecc=0` | Non-root CUPTI / `ncu` / `nsys` (`RMRestrictProfilingToAdminUsers=0`) and zero-reboot dynamic ECC disable without flashing InfoROM |
 
@@ -126,6 +126,7 @@ Key tunable parameters:
 - `dyn_bar1_p2p=1` *(default)* — Enables Dynamic BAR1 P2P (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1` + `RMForceP2PType=2`) in GSP-RM alongside `EnableResizableBar=1`.
 - `enable_resizable_bar=1` *(default)* — Automatically expands BAR1 to the largest supported ReBAR aperture.
 - `force_p2p=0x11` *(default)* — Enables PCIe P2P Read+Write (`0x211` opts into PCIe P2P Atomics).
+- `unlock_sli=1` *(default)* — Enables unlocked multi-GPU 3D SLI config reporting (`0x0000_0210..021d`) with automatic fallback to single-GPU mode when fewer than 2 GPUs remain (`unlock_sli=0` to disable).
 - `unpriv_profiling=1` *(default)* — Allows non-root CUPTI / `ncu` / `nsys` hardware performance counters.
 - `disable_ecc=0` *(opt-in)* — Zero-reboot dynamic ECC disable toggle across RMAPI, UVM, and GSP-RM.
 - `live_pci_irq=1` *(default)* — Storm-guarded hardware MSI-X/PCI IRQ servicing across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU.
@@ -157,7 +158,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ## 🏗️ `580.178.04` Subsystem Parity & Kernel Module Suite
 
-`nvdriver` ships **4 standalone Linux kernel modules** (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`) with **100% Linux UVM ioctl parity (`73/73`)**, **2,096/2,096 RM controls dispatched**, and **943 passing Rust workspace unit/oracle tests**:
+`nvdriver` ships **4 standalone Linux kernel modules** (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`) with **100% Linux UVM ioctl parity (`73/73`)**, **2,096/2,096 RM controls dispatched**, and **945 passing Rust workspace unit/oracle tests**:
 
 | Domain | Ported Subsystems (`src/nvidia/src/` & `kernel-open/`) |
 | :--- | :--- |
@@ -201,7 +202,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 - **GV100 Dynamic V/F Above 1290 MHz:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V`) for `1425–1530 MHz` across all silicon bins requires full PMU `VFE` + `THERM` + `CLK` + `VOLT` prerequisite bring-up. Until complete, `nvidia_rs.ko` safely caps GPC to `1290 MHz` by default whenever voltage scaling is inactive.
 - **Non-Volta & Display-Attached Silicon:** Maxwell, Pascal, and Turing–Blackwell–Rubin GSP-RM/Display HALs are implemented and verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`), but have not yet been validated on physical non-Volta or display-attached GPUs.
-- **Legacy 3D AFR/SFR SLI Grouping:** Multi-GPU compute P2P (`PCIe BAR1` / `NVLink` / `GPUDirect RDMA`) and Multi-Head SLI / Mosaic Framelock (`NV30F1`) are unlocked, while legacy 3D AFR/SFR SLI configuration queries (`0x0000_0210..021d`) currently match stock `580.178.04` single-device defaults (`0` linked 3D SLI configs).
+- **3D SLI Physical Silicon & Fallback:** Multi-GPU 3D SLI configuration reporting (`0x0000_0210..021d`, `unlock_sli=1`) and automatic single-GPU fallback on unplug/detach are implemented and unit-tested offline alongside unlocked SLI / Mosaic Framelock (`NV30F1`), while physical multi-GPU 3D AFR/SFR rendering still depends on userspace OpenGL/Vulkan/display bridge validation.
 - **Discrete PCIe GPUs Only (x86_64 & ARM64):** Tegra integrated SoCs (Jetson Orin / Thor) are not supported.
 
 ---
