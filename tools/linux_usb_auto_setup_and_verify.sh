@@ -14,8 +14,18 @@
 #   REBOOT_DELAY=10            (seconds before reboot; default: 10)
 #   NO_REBOOT=1                (do not reboot automatically)
 #   REBOOT_ON_ERROR=1          (reboot even if a step fails; default: 0)
+#   AUTORUN_ONESHOT=1          (set by nvdriver-autorun.service: on success the service
+#                               disables itself before rebooting; after MAX_ATTEMPTS failed
+#                               boots it also disables itself so a crash can never loop)
+#   MAX_ATTEMPTS=3             (boot-time attempts before the service gives up)
 
 set -Eeuo pipefail
+
+AUTORUN_ONESHOT="${AUTORUN_ONESHOT:-0}"
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
+AUTORUN_UNIT="nvdriver-autorun.service"
+AUTORUN_STATE_DIR="/var/lib/nvdriver-autorun"
+SYSTEM_LOG_DIR="/var/log/nvdriver-autorun"
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -44,6 +54,24 @@ log() {
 
 flush_logs() {
   cp -f "$LOG_FILE" "$LATEST_LOG" 2>/dev/null || true
+  # Second copy outside the repo so the log survives even if the checkout is replaced.
+  mkdir -p "$SYSTEM_LOG_DIR" 2>/dev/null || true
+  cp -f "$LOG_FILE" "$SYSTEM_LOG_DIR/" 2>/dev/null || true
+  cp -f "$LOG_FILE" "$SYSTEM_LOG_DIR/latest.log" 2>/dev/null || true
+  sync || true
+}
+
+# Removes the boot-time auto-run so it never runs (or reboots) again.
+disable_autorun() {
+  local reason="$1"
+  if [ "$AUTORUN_ONESHOT" != "1" ]; then
+    return 0
+  fi
+  log "Disabling $AUTORUN_UNIT ($reason)."
+  systemctl disable "$AUTORUN_UNIT" 2>/dev/null \
+    || rm -f "/etc/systemd/system/multi-user.target.wants/$AUTORUN_UNIT"
+  mkdir -p "$AUTORUN_STATE_DIR" 2>/dev/null || true
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$reason" >"$AUTORUN_STATE_DIR/done" 2>/dev/null || true
   sync || true
 }
 
@@ -72,6 +100,9 @@ on_error() {
   log "ERROR: command failed at line $line (exit code $rc)"
   log "--- Recent dmesg (last 60 lines) ---"
   dmesg | tail -n 60 || true
+  if [ "$AUTORUN_ONESHOT" = "1" ] && [ "${ATTEMPT:-0}" -ge "$MAX_ATTEMPTS" ]; then
+    disable_autorun "gave up after $ATTEMPT failed attempts"
+  fi
   flush_logs
   if [ "$REBOOT_ON_ERROR" = "1" ]; then
     do_reboot "error exit=$rc"
@@ -86,6 +117,23 @@ trap 'on_error $LINENO' ERR
 if [ "$(id -u)" -ne 0 ]; then
   log "ERROR: please run as root (e.g. sudo bash tools/linux_usb_auto_setup_and_verify.sh)"
   exit 1
+fi
+
+ATTEMPT=0
+if [ "$AUTORUN_ONESHOT" = "1" ]; then
+  mkdir -p "$AUTORUN_STATE_DIR"
+  ATTEMPT=$(( $(cat "$AUTORUN_STATE_DIR/attempts" 2>/dev/null || echo 0) + 1 ))
+  echo "$ATTEMPT" >"$AUTORUN_STATE_DIR/attempts"
+  sync || true
+  if [ "$ATTEMPT" -gt "$MAX_ATTEMPTS" ]; then
+    log "Boot-time attempt $ATTEMPT exceeds MAX_ATTEMPTS=$MAX_ATTEMPTS; not running again."
+    disable_autorun "attempt limit exceeded"
+    flush_logs
+    exit 0
+  fi
+  # A crash/panic in a previous attempt must not turn into a reboot loop.
+  REBOOT_ON_ERROR=0
+  log "Boot-time auto-run attempt $ATTEMPT/$MAX_ATTEMPTS"
 fi
 
 log "============================================================"
@@ -210,4 +258,5 @@ dmesg | grep -iE 'nvidia_rs|nvdriver|rebar|p2p|sli' | tail -n 80 || true
 # 6. Flush logs and reboot
 # ------------------------------------------------------------------
 log "[Step 6/6] All checks completed successfully!"
+disable_autorun "completed successfully"
 do_reboot "completed successfully"

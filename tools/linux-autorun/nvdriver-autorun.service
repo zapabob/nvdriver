@@ -1,0 +1,23 @@
+[Unit]
+Description=nvdriver one-shot boot-time build, load, verify, log and reboot
+Documentation=file:///opt/nvdriver/tools/linux_usb_auto_setup_and_verify.sh
+Wants=network-online.target
+After=network-online.target systemd-modules-load.service
+ConditionPathExists=/opt/nvdriver/tools/linux_usb_auto_setup_and_verify.sh
+ConditionPathExists=!/var/lib/nvdriver-autorun/done
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+Environment=AUTORUN_ONESHOT=1
+Environment=MAX_ATTEMPTS=3
+Environment=REBOOT_DELAY=30
+WorkingDirectory=/opt/nvdriver
+ExecStart=/usr/bin/env bash /opt/nvdriver/tools/linux_usb_auto_setup_and_verify.sh
+TimeoutStartSec=infinity
+StandardOutput=journal+console
+StandardError=journal+console
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target
